@@ -1,6 +1,9 @@
 // wpavk - Vulkan GPU WPA2-PSK cracker (tuned for Intel HD 4000 / hasvk).
-// Supports HC22000 (EAPOL + PMKID), wordlists (or stdin), masks, and benchmark.
+// Hashcat-style CLI: HC22000 (EAPOL + PMKID), masks, .hcmask queues,
+// custom charsets (?1..?4), wordlists, potfile, sessions/restore, and
+// interactive status/pause/quit controls (s / p / q).
 
+#include "cli_utils.h"
 #include "hc22000.h"
 #include "pbkdf2_spv.h"
 
@@ -43,30 +46,51 @@ static double now_sec(void) {
 
 static void usage(void) {
     fprintf(stderr,
-            "wpavk - fast Vulkan GPU WPA2-PSK cracker (PBKDF2-HMAC-SHA1)\n"
+            "wpavk - fast Vulkan GPU WPA2-PSK cracker (mode 22000)\n"
             "\n"
             "USAGE:\n"
             "    wpavk <handshake.hc22000> [ATTACK] [OPTIONS]\n"
+            "    wpavk --restore [--session <NAME>]\n"
             "\n"
             "ATTACK (choose one; default: --benchmark 10):\n"
-            "    -w, --wordlist <FILE>     Dictionary attack (use - for stdin)\n"
-            "    -m, --mask <MASK>         Mask attack (?l ?u ?d ?s ?a ?b ?\?)\n"
-            "    -b, --benchmark [SECS]    Benchmark generated 8-char candidates\n"
+            "    -w, --wordlist <FILE>          Dictionary attack (use - for stdin)\n"
+            "    -m, --mask <MASK|FILE.hcmask>  Mask or .hcmask queue file\n"
+            "    -b, --benchmark [SECS]         Benchmark generated 8-char candidates\n"
             "\n"
-            "OPTIONS:\n"
-            "    -B, --batch <N>           Candidates per GPU dispatch (default: 4096)\n"
-            "    -d, --device <N>          Vulkan physical device index (default: 0)\n"
-            "    -h, --help                Show this help\n"
+            "CUSTOM CHARSETS (for masks):\n"
+            "    -1, --custom-charset1 <CS>     Referenced as ?1 (e.g. ?l?d)\n"
+            "    -2, --custom-charset2 <CS>     Referenced as ?2\n"
+            "    -3, --custom-charset3 <CS>     Referenced as ?3\n"
+            "    -4, --custom-charset4 <CS>     Referenced as ?4\n"
             "\n"
-            "EXAMPLES:\n"
-            "    wpavk handshake.hc22000 --benchmark 10\n"
-            "    wpavk handshake.hc22000 -w rockyou.txt\n"
-            "    wpavk handshake.hc22000 -m 'air@?d?d?d?d'\n");
+            "SESSION / OUTPUT:\n"
+            "        --session <NAME>           Session name (default: wpavk)\n"
+            "        --restore                  Resume previous session\n"
+            "        --status                   Auto-print status block periodically\n"
+            "        --status-timer <SECS>      Seconds between auto-status (default: 10)\n"
+            "        --potfile-path <FILE>      Custom potfile path\n"
+            "        --potfile-disable          Do not read/write potfile\n"
+            "        --show                     Print cracked hash from potfile and exit\n"
+            "    -o, --outfile <FILE>           Write cracked hash:password to file\n"
+            "    -s, --skip <N>                 Skip first N candidates\n"
+            "    -l, --limit <N>                Stop after testing N candidates\n"
+            "        --quiet                    Minimal output\n"
+            "\n"
+            "GPU:\n"
+            "    -B, --batch <N>                Candidates per GPU dispatch (default: 4096)\n"
+            "    -d, --device <N>               Vulkan device index (default: 0)\n"
+            "    -h, --help                     Show this help\n"
+            "\n"
+            "INTERACTIVE KEYS:\n"
+            "    [s]tatus [p]ause [q]uit (saves restore checkpoint)\n"
+            "\n"
+            "MASK TOKENS:\n"
+            "    ?l a-z | ?u A-Z | ?d 0-9 | ?s symbols | ?a ASCII | ?b bytes | ?\? literal ?\n");
     exit(2);
 }
 
 // ---------------------------------------------------------------------------
-// Mask support (?l ?u ?d ?s ?a ?b ??)
+// Mask support (?l ?u ?d ?s ?a ?b ?? ?1..?4)
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -81,7 +105,73 @@ typedef struct {
     int total_overflow;
 } Mask;
 
-static int mask_parse(const char *s, Mask *m, char *err, size_t err_sz) {
+static void charset_add_unique(Charset *cs, uint8_t b) {
+    for (size_t i = 0; i < cs->len; i++) {
+        if (cs->chars[i] == b) return;
+    }
+    if (cs->len < 256) cs->chars[cs->len++] = b;
+}
+
+static int charset_add_builtin(Charset *cs, char tok) {
+    switch (tok) {
+    case 'l':
+        for (uint8_t c = 'a'; c <= 'z'; c++) charset_add_unique(cs, c);
+        return 0;
+    case 'u':
+        for (uint8_t c = 'A'; c <= 'Z'; c++) charset_add_unique(cs, c);
+        return 0;
+    case 'd':
+        for (uint8_t c = '0'; c <= '9'; c++) charset_add_unique(cs, c);
+        return 0;
+    case 's': {
+        const char *sym = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+        for (const char *p = sym; *p; p++) charset_add_unique(cs, (uint8_t)*p);
+        return 0;
+    }
+    case 'a':
+        for (int c = 0x20; c < 0x7f; c++) charset_add_unique(cs, (uint8_t)c);
+        return 0;
+    case 'b':
+        for (int c = 0; c < 256; c++) charset_add_unique(cs, (uint8_t)c);
+        return 0;
+    case '?':
+        charset_add_unique(cs, '?');
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+static int charset_compile(const char *spec, Charset *out, char *err,
+                           size_t err_sz) {
+    memset(out, 0, sizeof(*out));
+    size_t slen = strlen(spec);
+    for (size_t i = 0; i < slen; i++) {
+        if (spec[i] == '?') {
+            i++;
+            if (i >= slen) {
+                snprintf(err, err_sz, "custom charset ends with lone '?'");
+                return -1;
+            }
+            if (charset_add_builtin(out, spec[i]) != 0) {
+                snprintf(err, err_sz, "unknown token '?%c' in custom charset",
+                         spec[i]);
+                return -1;
+            }
+        } else {
+            charset_add_unique(out, (uint8_t)spec[i]);
+        }
+    }
+    if (out->len == 0) {
+        snprintf(err, err_sz, "empty custom charset");
+        return -1;
+    }
+    return 0;
+}
+
+static int mask_parse(const char *s, const Charset custom[4],
+                      const int custom_set[4], Mask *m, char *err,
+                      size_t err_sz) {
     memset(m, 0, sizeof(*m));
     size_t i = 0;
     size_t slen = strlen(s);
@@ -98,41 +188,16 @@ static int mask_parse(const char *s, Mask *m, char *err, size_t err_sz) {
                          "mask ends with a lone '?' (use ?? for literal ?)");
                 return -1;
             }
-            switch (s[i]) {
-            case 'l':
-                memcpy(cs->chars, "abcdefghijklmnopqrstuvwxyz", 26);
-                cs->len = 26;
-                break;
-            case 'u':
-                memcpy(cs->chars, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 26);
-                cs->len = 26;
-                break;
-            case 'd':
-                memcpy(cs->chars, "0123456789", 10);
-                cs->len = 10;
-                break;
-            case 's': {
-                const char *sym = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
-                size_t n = strlen(sym);
-                memcpy(cs->chars, sym, n);
-                cs->len = n;
-                break;
-            }
-            case 'a': {
-                size_t n = 0;
-                for (int c = 0x20; c < 0x7f; c++) cs->chars[n++] = (uint8_t)c;
-                cs->len = n;
-                break;
-            }
-            case 'b':
-                for (int c = 0; c < 256; c++) cs->chars[c] = (uint8_t)c;
-                cs->len = 256;
-                break;
-            case '?':
-                cs->chars[0] = '?';
-                cs->len = 1;
-                break;
-            default:
+            if (s[i] >= '1' && s[i] <= '4') {
+                int idx = s[i] - '1';
+                if (!custom_set[idx]) {
+                    snprintf(err, err_sz,
+                             "mask uses ?%c but custom charset %c is not set",
+                             s[i], s[i]);
+                    return -1;
+                }
+                *cs = custom[idx];
+            } else if (charset_add_builtin(cs, s[i]) != 0) {
                 snprintf(err, err_sz,
                          "unknown mask token '?%c' (use ?? for literal ?)",
                          s[i]);
@@ -173,24 +238,6 @@ static inline void mask_materialize(const Mask *m, __uint128_t idx,
     }
 }
 
-static void print_u128(__uint128_t v, char *buf, size_t buf_sz) {
-    if (v == 0) {
-        snprintf(buf, buf_sz, "0");
-        return;
-    }
-    char tmp[64];
-    int n = 0;
-    while (v > 0 && n < 63) {
-        tmp[n++] = (char)('0' + (int)(v % 10));
-        v /= 10;
-    }
-    size_t pos = 0;
-    while (n > 0 && pos + 1 < buf_sz) {
-        buf[pos++] = tmp[--n];
-    }
-    buf[pos] = '\0';
-}
-
 static void pack_be_words(const uint8_t *bytes, size_t len, uint32_t out[16]) {
     memset(out, 0, 16 * sizeof(uint32_t));
     if (len > 64) len = 64;
@@ -200,9 +247,7 @@ static void pack_be_words(const uint8_t *bytes, size_t len, uint32_t out[16]) {
 }
 
 static void unpack_be_pmk(const uint32_t w[8], uint8_t out[32]) {
-    for (int i = 0; i < 8; i++) {
-        store_be32(out + i * 4, w[i]);
-    }
+    for (int i = 0; i < 8; i++) store_be32(out + i * 4, w[i]);
 }
 
 static void build_salt_block(const uint8_t *essid, size_t n, uint32_t ctr,
@@ -219,29 +264,7 @@ static void build_salt_block(const uint8_t *essid, size_t n, uint32_t ctr,
     for (int i = 0; i < 8; i++) {
         bytes[56 + i] = (uint8_t)(bits >> (56 - i * 8));
     }
-    for (int j = 0; j < 16; j++) {
-        out[j] = load_be32(bytes + j * 4);
-    }
-}
-
-static void print_password(const uint8_t *pw, size_t len) {
-    int printable = 1;
-    for (size_t i = 0; i < len; i++) {
-        if (pw[i] < 0x20 || pw[i] >= 0x7f) {
-            printable = 0;
-            break;
-        }
-    }
-    printf("FOUND: ");
-    if (printable) {
-        fwrite(pw, 1, len, stdout);
-    } else {
-        printf("hex:");
-        for (size_t i = 0; i < len; i++) printf("%02x", pw[i]);
-    }
-    printf("\nPassword (hex): ");
-    for (size_t i = 0; i < len; i++) printf("%02x", pw[i]);
-    printf("\n");
+    for (int j = 0; j < 16; j++) out[j] = load_be32(bytes + j * 4);
 }
 
 static void bench_word(uint64_t counter, uint8_t out[8]) {
@@ -251,6 +274,105 @@ static void bench_word(uint64_t counter, uint8_t out[8]) {
         out[i] = (uint8_t)alpha[counter % 62];
         counter /= 62;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hashcat-style status printing
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    const char *session;
+    const char *status;
+    const Handshake *hs;
+    const char *guess_label; // "Guess.Mask" or "Guess.Base"
+    const char *guess_value;
+    size_t guess_len;
+    size_t queue_cur;
+    size_t queue_total;
+    time_t started_wall;
+    double elapsed_total;
+    double last_batch_ms;
+    uint32_t batch_size;
+    uint64_t tested;
+    __uint128_t progress_cur;
+    __uint128_t progress_total;
+    int progress_overflow;
+    int has_progress_total;
+    const char *cand_first;
+    const char *cand_last;
+} StatusInfo;
+
+static void print_status(const StatusInfo *s) {
+    char t_start_str[64], t_el_str[64];
+    format_walltime(s->started_wall, t_start_str, sizeof(t_start_str));
+    format_duration(s->elapsed_total, t_el_str, sizeof(t_el_str));
+
+    double rate = (s->elapsed_total > 1e-6) ? (double)s->tested / s->elapsed_total : 0.0;
+
+    printf("\n");
+    printf("Session..........: %s\n", s->session);
+    printf("Status...........: %s\n", s->status);
+    printf("Hash.Mode........: 22000 (WPA-PBKDF2-PMKID+EAPOL)\n");
+    printf("Hash.Target......: %s essid=\"", s->hs->kind == HASH_PMKID ? "PMKID" : "EAPOL");
+    for (size_t i = 0; i < s->hs->essid_len; i++) {
+        uint8_t c = s->hs->essid[i];
+        putchar((c >= 0x20 && c < 0x7f) ? (int)c : '.');
+    }
+    printf("\" (ap=%02x%02x%02x%02x%02x%02x)\n", s->hs->ap[0], s->hs->ap[1],
+           s->hs->ap[2], s->hs->ap[3], s->hs->ap[4], s->hs->ap[5]);
+    printf("Time.Started.....: %s (%s)\n", t_start_str, t_el_str);
+
+    if (s->has_progress_total && !s->progress_overflow && rate > 1.0 &&
+        s->progress_cur < s->progress_total) {
+        double rem = (double)(s->progress_total - s->progress_cur) / rate;
+        char eta_dur[64], eta_wall[64];
+        format_duration(rem, eta_dur, sizeof(eta_dur));
+        if (rem < 3.15e10) {
+            format_walltime(time(NULL) + (time_t)rem, eta_wall, sizeof(eta_wall));
+            printf("Time.Estimated...: %s (%s)\n", eta_wall, eta_dur);
+        } else {
+            printf("Time.Estimated...: %s\n", eta_dur);
+        }
+    } else if (s->has_progress_total && s->progress_overflow) {
+        printf("Time.Estimated...: > 100000 years\n");
+    }
+
+    if (s->guess_value && s->guess_value[0]) {
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "%s", s->guess_label);
+        size_t ll = strlen(lbl);
+        while (ll < 17) lbl[ll++] = '.';
+        lbl[ll] = '\0';
+        if (s->guess_len > 0) {
+            printf("%s: %s [%zu]\n", lbl, s->guess_value, s->guess_len);
+        } else {
+            printf("%s: %s\n", lbl, s->guess_value);
+        }
+    }
+    if (s->queue_total > 0) {
+        double qpct = ((double)s->queue_cur / (double)s->queue_total) * 100.0;
+        printf("Guess.Queue......: %zu/%zu (%.2f%%)\n", s->queue_cur,
+               s->queue_total, qpct);
+    }
+
+    printf("Speed.#01........: %8.0f H/s (%.2fms) @ Batch:%u Local:%u\n", rate,
+           s->last_batch_ms, s->batch_size, LOCAL_SIZE);
+
+    if (s->has_progress_total && !s->progress_overflow && s->progress_total > 0) {
+        char cur_s[64], tot_s[64];
+        print_u128(s->progress_cur, cur_s, sizeof(cur_s));
+        print_u128(s->progress_total, tot_s, sizeof(tot_s));
+        double pct = ((double)s->progress_cur / (double)s->progress_total) * 100.0;
+        printf("Progress.........: %s/%s (%.2f%%)\n", cur_s, tot_s, pct);
+    } else {
+        printf("Progress.........: %llu\n", (unsigned long long)s->tested);
+    }
+
+    if (s->cand_first && s->cand_last) {
+        printf("Candidates.#01...: %s -> %s\n", s->cand_first, s->cand_last);
+    }
+    printf("\n");
+    fflush(stdout);
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +408,7 @@ typedef struct {
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;
     uint32_t batch_size;
+    char dev_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     struct PushParams params;
 } VkCtx;
 
@@ -360,10 +483,7 @@ static void vk_init(VkCtx *v, uint32_t dev_index, uint32_t batch_size,
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(v->phys, &props);
-    printf("Device: %s (Vulkan %u.%u.%u) | batch: %u | local_size: %u\n",
-           props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
-           VK_API_VERSION_MINOR(props.apiVersion),
-           VK_API_VERSION_PATCH(props.apiVersion), batch_size, LOCAL_SIZE);
+    snprintf(v->dev_name, sizeof(v->dev_name), "%s", props.deviceName);
 
     uint32_t qf_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(v->phys, &qf_count, NULL);
@@ -407,7 +527,6 @@ static void vk_init(VkCtx *v, uint32_t dev_index, uint32_t batch_size,
     create_buffer(v->dev, &mp, v->out_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                   &v->out_buf, &v->out_mem);
 
-    // Persistently map both host-coherent buffers (zero map/unmap per batch).
     VK_CHECK(vkMapMemory(v->dev, v->pw_mem, 0, v->pw_bytes, 0,
                          (void **)&v->pw_ptr));
     VK_CHECK(vkMapMemory(v->dev, v->out_mem, 0, v->out_bytes, 0,
@@ -522,11 +641,12 @@ static void vk_init(VkCtx *v, uint32_t dev_index, uint32_t batch_size,
     build_salt_block(hs->essid, hs->essid_len, 2u, v->params.s2);
 }
 
-static void vk_dispatch(VkCtx *v, uint32_t count) {
+static double vk_dispatch(VkCtx *v, uint32_t count) {
     v->params.num_cands = count;
     uint32_t total_threads = count * 2u;
     uint32_t groups = (total_threads + LOCAL_SIZE - 1u) / LOCAL_SIZE;
 
+    double t0 = now_sec();
     VK_CHECK(vkResetCommandBuffer(v->cmd, 0));
     VkCommandBufferBeginInfo cbbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -547,6 +667,7 @@ static void vk_dispatch(VkCtx *v, uint32_t count) {
     };
     VK_CHECK(vkQueueSubmit(v->queue, 1, &si, VK_NULL_HANDLE));
     VK_CHECK(vkQueueWaitIdle(v->queue));
+    return (now_sec() - t0) * 1000.0;
 }
 
 static void vk_destroy(VkCtx *v) {
@@ -576,10 +697,10 @@ static char *read_first_line(const char *path) {
     size_t cap = 0;
     ssize_t n;
     while ((n = getline(&line, &cap, f)) != -1) {
-        // skip empty/comment lines
         size_t s = 0;
         while (s < (size_t)n && isspace((unsigned char)line[s])) s++;
         if (s < (size_t)n && line[s] != '#') {
+            trim_line(line);
             fclose(f);
             return line;
         }
@@ -590,33 +711,111 @@ static char *read_first_line(const char *path) {
     return NULL;
 }
 
+static void write_outfile(const char *path, const char *hs_line,
+                          const uint8_t *pw, size_t len) {
+    FILE *f = fopen(path, "a");
+    if (!f) {
+        fprintf(stderr, "warning: cannot write outfile %s: %s\n", path,
+                strerror(errno));
+        return;
+    }
+    fprintf(f, "%s:", hs_line);
+    int printable = 1;
+    for (size_t i = 0; i < len; i++) {
+        if (pw[i] < 0x20 || pw[i] >= 0x7f) printable = 0;
+    }
+    if (printable) {
+        fwrite(pw, 1, len, f);
+    } else {
+        fprintf(f, "$HEX[");
+        for (size_t i = 0; i < len; i++) fprintf(f, "%02x", pw[i]);
+        fprintf(f, "]");
+    }
+    fprintf(f, "\n");
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) usage();
 
     const char *hs_path = NULL;
     const char *wl_path = NULL;
-    const char *mask_str = NULL;
+    const char *mask_arg = NULL;
+    const char *session = "wpavk";
+    const char *pot_arg = NULL;
+    const char *outfile = NULL;
+    const char *cli_cs[4] = {NULL, NULL, NULL, NULL};
+
     int do_bench = 0;
+    int do_restore = 0;
+    int do_status_auto = 0;
+    int pot_disable = 0;
+    int show_only = 0;
+    int quiet = 0;
     double bench_secs = 10.0;
+    double status_timer = 10.0;
     uint32_t batch_size = 4096;
     uint32_t dev_index = 0;
+    __uint128_t skip = 0;
+    __uint128_t limit = 0;
+    int has_limit = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             usage();
         } else if (strcmp(a, "-w") == 0 || strcmp(a, "--wordlist") == 0) {
-            if (++i >= argc) {
-                fprintf(stderr, "error: --wordlist needs a path\n");
-                return 2;
-            }
+            if (++i >= argc) { fprintf(stderr, "error: --wordlist needs a path\n"); return 2; }
             wl_path = argv[i];
         } else if (strcmp(a, "-m") == 0 || strcmp(a, "--mask") == 0) {
-            if (++i >= argc) {
-                fprintf(stderr, "error: --mask needs a mask string\n");
+            if (++i >= argc) { fprintf(stderr, "error: --mask needs a mask or .hcmask file\n"); return 2; }
+            mask_arg = argv[i];
+        } else if (strcmp(a, "-1") == 0 || strcmp(a, "--custom-charset1") == 0) {
+            if (++i >= argc) return 2;
+            cli_cs[0] = argv[i];
+        } else if (strcmp(a, "-2") == 0 || strcmp(a, "--custom-charset2") == 0) {
+            if (++i >= argc) return 2;
+            cli_cs[1] = argv[i];
+        } else if (strcmp(a, "-3") == 0 || strcmp(a, "--custom-charset3") == 0) {
+            if (++i >= argc) return 2;
+            cli_cs[2] = argv[i];
+        } else if (strcmp(a, "-4") == 0 || strcmp(a, "--custom-charset4") == 0) {
+            if (++i >= argc) return 2;
+            cli_cs[3] = argv[i];
+        } else if (strcmp(a, "--session") == 0) {
+            if (++i >= argc) return 2;
+            session = argv[i];
+        } else if (strcmp(a, "--restore") == 0) {
+            do_restore = 1;
+        } else if (strcmp(a, "--status") == 0) {
+            do_status_auto = 1;
+        } else if (strcmp(a, "--status-timer") == 0) {
+            if (++i >= argc) return 2;
+            status_timer = strtod(argv[i], NULL);
+            if (status_timer <= 0.0) status_timer = 10.0;
+        } else if (strcmp(a, "--potfile-path") == 0) {
+            if (++i >= argc) return 2;
+            pot_arg = argv[i];
+        } else if (strcmp(a, "--potfile-disable") == 0) {
+            pot_disable = 1;
+        } else if (strcmp(a, "--show") == 0) {
+            show_only = 1;
+        } else if (strcmp(a, "-o") == 0 || strcmp(a, "--outfile") == 0) {
+            if (++i >= argc) return 2;
+            outfile = argv[i];
+        } else if (strcmp(a, "-s") == 0 || strcmp(a, "--skip") == 0) {
+            if (++i >= argc || parse_u128(argv[i], &skip) != 0) {
+                fprintf(stderr, "error: --skip needs a non-negative integer\n");
                 return 2;
             }
-            mask_str = argv[i];
+        } else if (strcmp(a, "-l") == 0 || strcmp(a, "--limit") == 0) {
+            if (++i >= argc || parse_u128(argv[i], &limit) != 0) {
+                fprintf(stderr, "error: --limit needs a non-negative integer\n");
+                return 2;
+            }
+            has_limit = 1;
+        } else if (strcmp(a, "--quiet") == 0) {
+            quiet = 1;
         } else if (strcmp(a, "-b") == 0 || strcmp(a, "--benchmark") == 0) {
             do_bench = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -628,10 +827,7 @@ int main(int argc, char **argv) {
                 }
             }
         } else if (strcmp(a, "-B") == 0 || strcmp(a, "--batch") == 0) {
-            if (++i >= argc) {
-                fprintf(stderr, "error: --batch needs a positive integer\n");
-                return 2;
-            }
+            if (++i >= argc) return 2;
             long v = strtol(argv[i], NULL, 10);
             if (v < 1 || v > 1048576) {
                 fprintf(stderr, "error: --batch must be in 1..1048576\n");
@@ -639,15 +835,9 @@ int main(int argc, char **argv) {
             }
             batch_size = (uint32_t)v;
         } else if (strcmp(a, "-d") == 0 || strcmp(a, "--device") == 0) {
-            if (++i >= argc) {
-                fprintf(stderr, "error: --device needs a non-negative integer\n");
-                return 2;
-            }
+            if (++i >= argc) return 2;
             long v = strtol(argv[i], NULL, 10);
-            if (v < 0) {
-                fprintf(stderr, "error: --device must be >= 0\n");
-                return 2;
-            }
+            if (v < 0) return 2;
             dev_index = (uint32_t)v;
         } else if (a[0] == '-' && a[1] != '\0') {
             fprintf(stderr, "error: unknown option %s\n", a);
@@ -660,14 +850,47 @@ int main(int argc, char **argv) {
         }
     }
 
-    int modes = (wl_path != NULL) + (mask_str != NULL) + do_bench;
+    char restore_path[512];
+    default_restore_path(session, restore_path, sizeof(restore_path));
+
+    char pot_path[512];
+    if (pot_arg) {
+        snprintf(pot_path, sizeof(pot_path), "%s", pot_arg);
+    } else {
+        default_potfile_path(pot_path, sizeof(pot_path));
+    }
+
+    RestoreState rs;
+    memset(&rs, 0, sizeof(rs));
+    if (do_restore) {
+        if (restore_load(restore_path, &rs) != 0) {
+            fprintf(stderr, "error: cannot load restore file %s\n", restore_path);
+            return 1;
+        }
+        hs_path = rs.hs_path;
+        if (rs.batch_size > 0) batch_size = rs.batch_size;
+        for (int i = 0; i < 4; i++) {
+            if (rs.cs[i][0]) cli_cs[i] = rs.cs[i];
+        }
+        if (strcmp(rs.mode, "wordlist") == 0) {
+            wl_path = rs.target;
+        } else {
+            mask_arg = rs.target;
+        }
+        if (!quiet) {
+            printf("Restoring session '%s' from %s (tested: %llu)\n", session,
+                   restore_path, (unsigned long long)rs.tested);
+        }
+    }
+
+    if (!hs_path) usage();
+
+    int modes = (wl_path != NULL) + (mask_arg != NULL) + do_bench;
     if (modes > 1) {
-        fprintf(stderr,
-                "error: choose only one of --wordlist, --mask, --benchmark\n");
+        fprintf(stderr, "error: choose only one of --wordlist, --mask, --benchmark\n");
         return 2;
     }
-    if (modes == 0) do_bench = 1;
-    if (!hs_path) usage();
+    if (modes == 0 && !show_only) do_bench = 1;
 
     char *hs_line = read_first_line(hs_path);
     if (!hs_line) return 1;
@@ -679,31 +902,156 @@ int main(int argc, char **argv) {
         free(hs_line);
         return 1;
     }
-    free(hs_line);
-    handshake_print(&hs);
+
+    // Potfile check / --show
+    if (!pot_disable && !do_bench) {
+        char cached[256];
+        if (potfile_lookup(pot_path, hs_line, cached, sizeof(cached))) {
+            printf("%s:%s\n", hs_line, cached);
+            if (show_only) {
+                free(hs_line);
+                handshake_free(&hs);
+                return 0;
+            }
+            if (!quiet) {
+                printf("INFO: Hash already present in potfile (%s). Use --potfile-disable to re-crack.\n",
+                       pot_path);
+            }
+            free(hs_line);
+            handshake_free(&hs);
+            return 0;
+        } else if (show_only) {
+            free(hs_line);
+            handshake_free(&hs);
+            return 0;
+        }
+    } else if (show_only) {
+        free(hs_line);
+        handshake_free(&hs);
+        return 0;
+    }
+
+    // Compile CLI custom charsets (?1..?4)
+    Charset base_cs[4];
+    int base_cs_set[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 4; i++) {
+        if (cli_cs[i]) {
+            if (charset_compile(cli_cs[i], &base_cs[i], err, sizeof(err)) != 0) {
+                fprintf(stderr, "error: --custom-charset%d: %s\n", i + 1, err);
+                free(hs_line);
+                handshake_free(&hs);
+                return 2;
+            }
+            base_cs_set[i] = 1;
+        }
+    }
 
     signal(SIGINT, on_sigint);
+    TermState term;
+    term_init(&term);
 
     VkCtx vk;
     vk_init(&vk, dev_index, batch_size, &hs);
 
-    uint64_t tested = 0;
+    if (!quiet) {
+        printf("wpavk (mode 22000) | %s | Batch:%u Local:%u\n", vk.dev_name,
+               batch_size, LOCAL_SIZE);
+        handshake_print(&hs);
+        if (term.active) {
+            printf("Controls: [s]tatus [p]ause [q]uit\n");
+        }
+        fflush(stdout);
+    }
+
+    time_t started_wall = time(NULL);
+    double t_start = now_sec();
+    double elapsed_prev = do_restore ? rs.elapsed_prev : 0.0;
+    double last_status = t_start;
+    double last_batch_ms = 0.0;
+
+    uint64_t tested = do_restore ? rs.tested : 0;
+    uint64_t run_tested = 0;
     int found = 0;
+    int quit_key = 0;
+    int paused = 0;
     uint8_t found_pw[64];
     size_t found_len = 0;
-    double t_start = now_sec();
-    double last_status = t_start;
+
+    StatusInfo si = {0};
+    si.session = session;
+    si.status = "Running";
+    si.hs = &hs;
+    si.started_wall = started_wall;
+    si.batch_size = batch_size;
+
+    char cand_first[72] = {0}, cand_last[72] = {0};
+    char guess_buf[256] = {0};
+
+    // Helper macro to handle interactive keys + auto-status
+    #define HANDLE_KEYS_AND_STATUS() do {                                      \
+        int _k;                                                                \
+        while ((_k = term_poll_key(&term)) != 0) {                             \
+            if (_k == 's' || _k == 'S' || _k == '\n' || _k == '\r') {          \
+                si.elapsed_total = elapsed_prev + (now_sec() - t_start);       \
+                si.tested = tested;                                            \
+                si.last_batch_ms = last_batch_ms;                              \
+                si.cand_first = cand_first;                                    \
+                si.cand_last = cand_last;                                      \
+                si.status = paused ? "Paused" : "Running";                     \
+                print_status(&si);                                             \
+                last_status = now_sec();                                       \
+            } else if (_k == 'p' || _k == 'P') {                               \
+                paused = !paused;                                              \
+                printf("%s\n", paused ? "Paused (press p to resume, q to quit)" : "Resumed"); \
+                fflush(stdout);                                                \
+                while (paused && !g_stop && !quit_key) {                       \
+                    usleep(100000);                                            \
+                    int _pk = term_poll_key(&term);                            \
+                    if (_pk == 'p' || _pk == 'P') { paused = 0; printf("Resumed\n"); fflush(stdout); } \
+                    else if (_pk == 'q' || _pk == 'Q') { quit_key = 1; paused = 0; } \
+                    else if (_pk == 's' || _pk == 'S') {                       \
+                        si.elapsed_total = elapsed_prev + (now_sec() - t_start); \
+                        si.tested = tested; si.status = "Paused";              \
+                        print_status(&si);                                     \
+                    }                                                          \
+                }                                                              \
+            } else if (_k == 'q' || _k == 'Q') {                               \
+                quit_key = 1;                                                  \
+            }                                                                  \
+        }                                                                      \
+        if (!quiet && do_status_auto && (now_sec() - last_status >= status_timer)) { \
+            si.elapsed_total = elapsed_prev + (now_sec() - t_start);           \
+            si.tested = tested;                                                \
+            si.last_batch_ms = last_batch_ms;                                  \
+            si.cand_first = cand_first;                                        \
+            si.cand_last = cand_last;                                          \
+            si.status = "Running";                                             \
+            print_status(&si);                                                 \
+            last_status = now_sec();                                           \
+        }                                                                      \
+    } while (0)
 
     if (wl_path) {
-        FILE *f = (strcmp(wl_path, "-") == 0) ? stdin : fopen(wl_path, "r");
+        int is_stdin = (strcmp(wl_path, "-") == 0);
+        FILE *f = is_stdin ? stdin : fopen(wl_path, "r");
         if (!f) {
             fprintf(stderr, "error: cannot open wordlist %s: %s\n", wl_path,
                     strerror(errno));
+            term_restore(&term);
             vk_destroy(&vk);
+            free(hs_line);
             handshake_free(&hs);
             return 1;
         }
-        printf("Wordlist: %s\n", wl_path);
+        si.guess_label = "Guess.Base";
+        si.guess_value = is_stdin ? "stdin" : wl_path;
+        si.guess_len = 0;
+        si.queue_cur = 1;
+        si.queue_total = 1;
+        si.has_progress_total = 0;
+
+        __uint128_t target_skip = do_restore ? rs.pos : skip;
+        __uint128_t word_pos = 0;
 
         uint8_t (*cands)[64] = calloc(batch_size, 64);
         size_t *clens = calloc(batch_size, sizeof(size_t));
@@ -712,24 +1060,35 @@ int main(int argc, char **argv) {
         size_t cap = 0;
         ssize_t n;
 
-        while (!g_stop && !found) {
+        while (!g_stop && !quit_key && !found) {
             n = getline(&line, &cap, f);
             if (n >= 0) {
-                while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
-                    n--;
-                }
+                while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
                 if (n < 8 || n > 63) continue;
-                memcpy(cands[count], line, (size_t)n);
-                clens[count] = (size_t)n;
-                pack_be_words(cands[count], clens[count],
-                              vk.pw_ptr + (size_t)count * 16);
-                count++;
-                if (count < batch_size) continue;
+                if (word_pos < target_skip) {
+                    word_pos++;
+                    continue;
+                }
+                if (has_limit && (__uint128_t)(run_tested + count) >= limit) {
+                    n = -1;
+                    if (count == 0) break;
+                } else {
+                    memcpy(cands[count], line, (size_t)n);
+                    clens[count] = (size_t)n;
+                    pack_be_words(cands[count], clens[count],
+                                  vk.pw_ptr + (size_t)count * 16);
+                    count++;
+                    word_pos++;
+                    if (count < batch_size) continue;
+                }
             } else if (count == 0) {
                 break;
             }
 
-            vk_dispatch(&vk, count);
+            format_bytes_preview(cands[0], clens[0], cand_first, sizeof(cand_first));
+            format_bytes_preview(cands[count - 1], clens[count - 1], cand_last, sizeof(cand_last));
+
+            last_batch_ms = vk_dispatch(&vk, count);
             for (uint32_t i = 0; i < count; i++) {
                 uint8_t pmk[32];
                 unpack_be_pmk(vk.out_ptr + (size_t)i * 8, pmk);
@@ -741,126 +1100,233 @@ int main(int argc, char **argv) {
                 }
             }
             tested += count;
+            run_tested += count;
+            si.progress_cur = word_pos;
             count = 0;
 
-            double now = now_sec();
-            if (!found && now - last_status >= 1.0) {
-                double el = now - t_start;
-                fprintf(stderr, "[status] %6.1fs | %llu cands | %.1f H/s\n", el,
-                        (unsigned long long)tested, (double)tested / el);
-                last_status = now;
+            if (!is_stdin && !found) {
+                snprintf(rs.mode, sizeof(rs.mode), "wordlist");
+                snprintf(rs.hs_path, sizeof(rs.hs_path), "%s", hs_path);
+                snprintf(rs.target, sizeof(rs.target), "%s", wl_path);
+                rs.queue_idx = 0;
+                rs.pos = word_pos;
+                rs.tested = tested;
+                rs.elapsed_prev = elapsed_prev + (now_sec() - t_start);
+                rs.batch_size = batch_size;
+                restore_save(restore_path, &rs);
             }
+
+            HANDLE_KEYS_AND_STATUS();
             if (n < 0) break;
         }
 
         free(line);
         free(cands);
         free(clens);
-        if (f != stdin) fclose(f);
-    } else if (mask_str) {
-        Mask m;
-        if (mask_parse(mask_str, &m, err, sizeof(err)) != 0) {
-            fprintf(stderr, "error: %s\n", err);
+        if (!is_stdin) fclose(f);
+    } else if (mask_arg) {
+        MaskQueue mq = {0};
+        int is_hcmask = is_regular_file(mask_arg);
+        if (is_hcmask) {
+            if (mask_queue_load_file(&mq, mask_arg) != 0) {
+                fprintf(stderr, "error: cannot load .hcmask file %s\n", mask_arg);
+                term_restore(&term);
+                vk_destroy(&vk);
+                free(hs_line);
+                handshake_free(&hs);
+                return 1;
+            }
+        } else {
+            mask_queue_push_raw(&mq, mask_arg);
+        }
+
+        uint8_t (*cands)[64] = calloc(batch_size, 64);
+        size_t start_q = do_restore ? rs.queue_idx : 0;
+        if (start_q >= mq.len) start_q = 0;
+
+        for (size_t qi = start_q; qi < mq.len && !g_stop && !quit_key && !found; qi++) {
+            MaskEntry *me = &mq.items[qi];
+            Charset cs[4];
+            int cs_set[4];
+            for (int i = 0; i < 4; i++) {
+                cs[i] = base_cs[i];
+                cs_set[i] = base_cs_set[i];
+                if (me->cs[i]) {
+                    if (charset_compile(me->cs[i], &cs[i], err, sizeof(err)) != 0) {
+                        fprintf(stderr, "error: .hcmask line %zu charset %d: %s\n",
+                                qi + 1, i + 1, err);
+                        found = -1;
+                        break;
+                    }
+                    cs_set[i] = 1;
+                }
+            }
+            if (found < 0) break;
+
+            Mask m;
+            if (mask_parse(me->mask, cs, cs_set, &m, err, sizeof(err)) != 0) {
+                fprintf(stderr, "error: %s\n", err);
+                found = -1;
+                break;
+            }
+
+            snprintf(guess_buf, sizeof(guess_buf), "%s", me->mask);
+            si.guess_label = "Guess.Mask";
+            si.guess_value = guess_buf;
+            si.guess_len = m.len;
+            si.queue_cur = qi + 1;
+            si.queue_total = mq.len;
+            si.has_progress_total = 1;
+            si.progress_total = m.total;
+            si.progress_overflow = m.total_overflow;
+
+            __uint128_t idx = (do_restore && qi == start_q) ? rs.pos : ((qi == 0) ? skip : 0);
+
+            while (!g_stop && !quit_key && !found && (m.total_overflow || idx < m.total)) {
+                uint32_t count = batch_size;
+                if (!m.total_overflow && m.total - idx < count) {
+                    count = (uint32_t)(m.total - idx);
+                }
+                if (has_limit && (__uint128_t)run_tested + count > limit) {
+                    if ((__uint128_t)run_tested >= limit) break;
+                    count = (uint32_t)(limit - run_tested);
+                }
+
+                for (uint32_t i = 0; i < count; i++) {
+                    mask_materialize(&m, idx + i, cands[i]);
+                    pack_be_words(cands[i], m.len, vk.pw_ptr + (size_t)i * 16);
+                }
+                format_bytes_preview(cands[0], m.len, cand_first, sizeof(cand_first));
+                format_bytes_preview(cands[count - 1], m.len, cand_last, sizeof(cand_last));
+
+                last_batch_ms = vk_dispatch(&vk, count);
+                for (uint32_t i = 0; i < count; i++) {
+                    uint8_t pmk[32];
+                    unpack_be_pmk(vk.out_ptr + (size_t)i * 8, pmk);
+                    if (handshake_verify_pmk(&hs, pmk)) {
+                        found = 1;
+                        found_len = m.len;
+                        memcpy(found_pw, cands[i], found_len);
+                        break;
+                    }
+                }
+                tested += count;
+                run_tested += count;
+                idx += count;
+                si.progress_cur = idx;
+
+                if (!found) {
+                    snprintf(rs.mode, sizeof(rs.mode), "%s", is_hcmask ? "hcmask" : "mask");
+                    snprintf(rs.hs_path, sizeof(rs.hs_path), "%s", hs_path);
+                    snprintf(rs.target, sizeof(rs.target), "%s", mask_arg);
+                    for (int i = 0; i < 4; i++) {
+                        snprintf(rs.cs[i], sizeof(rs.cs[i]), "%s", cli_cs[i] ? cli_cs[i] : "");
+                    }
+                    rs.queue_idx = qi;
+                    rs.pos = idx;
+                    rs.tested = tested;
+                    rs.elapsed_prev = elapsed_prev + (now_sec() - t_start);
+                    rs.batch_size = batch_size;
+                    restore_save(restore_path, &rs);
+                }
+
+                HANDLE_KEYS_AND_STATUS();
+            }
+            if (has_limit && (__uint128_t)run_tested >= limit) break;
+        }
+
+        free(cands);
+        mask_queue_free(&mq);
+        if (found < 0) {
+            term_restore(&term);
             vk_destroy(&vk);
+            free(hs_line);
             handshake_free(&hs);
             return 2;
         }
-        char tot_buf[64];
-        if (m.total_overflow) {
-            snprintf(tot_buf, sizeof(tot_buf), ">2^128");
-        } else {
-            print_u128(m.total, tot_buf, sizeof(tot_buf));
-        }
-        printf("Mask: %s | keyspace: %s | length: %zu\n", mask_str, tot_buf,
-               m.len);
-
-        uint8_t (*cands)[64] = calloc(batch_size, 64);
-        __uint128_t idx = 0;
-        while (!g_stop && !found && (m.total_overflow || idx < m.total)) {
-            uint32_t count = batch_size;
-            if (!m.total_overflow && m.total - idx < count) {
-                count = (uint32_t)(m.total - idx);
-            }
-            for (uint32_t i = 0; i < count; i++) {
-                mask_materialize(&m, idx + i, cands[i]);
-                pack_be_words(cands[i], m.len, vk.pw_ptr + (size_t)i * 16);
-            }
-            vk_dispatch(&vk, count);
-            for (uint32_t i = 0; i < count; i++) {
-                uint8_t pmk[32];
-                unpack_be_pmk(vk.out_ptr + (size_t)i * 8, pmk);
-                if (handshake_verify_pmk(&hs, pmk)) {
-                    found = 1;
-                    found_len = m.len;
-                    memcpy(found_pw, cands[i], found_len);
-                    break;
-                }
-            }
-            tested += count;
-            idx += count;
-
-            double now = now_sec();
-            if (!found && now - last_status >= 1.0) {
-                double el = now - t_start;
-                if (!m.total_overflow && m.total > 0) {
-                    double pct =
-                        ((double)idx / (double)m.total) * 100.0;
-                    fprintf(stderr,
-                            "[status] %6.1fs | %llu cands (%5.1f%%) | %.1f H/s\n",
-                            el, (unsigned long long)tested, pct,
-                            (double)tested / el);
-                } else {
-                    fprintf(stderr,
-                            "[status] %6.1fs | %llu cands | %.1f H/s\n", el,
-                            (unsigned long long)tested, (double)tested / el);
-                }
-                last_status = now;
-            }
-        }
-        free(cands);
     } else {
-        printf("Benchmark: generated 8-char candidates for %.2fs\n",
-               bench_secs);
+        // Benchmark mode
         double deadline = t_start + bench_secs;
         uint64_t counter = 0;
-        while (!g_stop && now_sec() < deadline) {
+        si.guess_label = "Guess.Mask";
+        si.guess_value = "benchmark (8-char base62)";
+        si.guess_len = 8;
+        si.has_progress_total = 0;
+
+        while (!g_stop && !quit_key && now_sec() < deadline) {
+            uint8_t first[8], last[8];
             for (uint32_t i = 0; i < batch_size; i++) {
                 uint8_t pw[8];
                 bench_word(counter++, pw);
+                if (i == 0) memcpy(first, pw, 8);
+                if (i + 1 == batch_size) memcpy(last, pw, 8);
                 pack_be_words(pw, 8, vk.pw_ptr + (size_t)i * 16);
             }
-            vk_dispatch(&vk, batch_size);
+            format_bytes_preview(first, 8, cand_first, sizeof(cand_first));
+            format_bytes_preview(last, 8, cand_last, sizeof(cand_last));
+            last_batch_ms = vk_dispatch(&vk, batch_size);
             for (uint32_t i = 0; i < batch_size; i++) {
                 uint8_t pmk[32];
                 unpack_be_pmk(vk.out_ptr + (size_t)i * 8, pmk);
                 (void)handshake_verify_pmk(&hs, pmk);
             }
             tested += batch_size;
-            double now = now_sec();
-            if (now - last_status >= 1.0) {
-                double el = now - t_start;
-                fprintf(stderr, "[status] %6.1fs | %llu cands | %.1f H/s\n", el,
-                        (unsigned long long)tested, (double)tested / el);
-                last_status = now;
-            }
+            HANDLE_KEYS_AND_STATUS();
         }
     }
 
-    double elapsed = now_sec() - t_start;
-    double rate = (elapsed > 1e-9) ? (double)tested / elapsed : 0.0;
-    printf("\nElapsed: %.3f s | Tested: %llu | Speed: %.2f H/s (%.2f kH/s)\n",
-           elapsed, (unsigned long long)tested, rate, rate / 1000.0);
+    term_restore(&term);
+
+    double elapsed_total = elapsed_prev + (now_sec() - t_start);
+    si.elapsed_total = elapsed_total;
+    si.tested = tested;
+    si.last_batch_ms = last_batch_ms;
+    si.cand_first = cand_first;
+    si.cand_last = cand_last;
+
     if (found) {
-        print_password(found_pw, found_len);
+        if (!pot_disable) potfile_append(pot_path, hs_line, found_pw, found_len);
+        if (outfile) write_outfile(outfile, hs_line, found_pw, found_len);
+        remove(restore_path); // session completed
+
+        if (quiet) {
+            printf("%s:", hs_line);
+            fwrite(found_pw, 1, found_len, stdout);
+            printf("\n");
+        } else {
+            printf("\n%s:", hs_line);
+            int printable = 1;
+            for (size_t i = 0; i < found_len; i++) {
+                if (found_pw[i] < 0x20 || found_pw[i] >= 0x7f) printable = 0;
+            }
+            if (printable) {
+                fwrite(found_pw, 1, found_len, stdout);
+            } else {
+                printf("$HEX[");
+                for (size_t i = 0; i < found_len; i++) printf("%02x", found_pw[i]);
+                printf("]");
+            }
+            printf("\n");
+            si.status = "Cracked";
+            print_status(&si);
+        }
     } else if (do_bench) {
-        printf("Benchmark complete.\n");
-    } else if (g_stop) {
-        printf("Stopped.\n");
+        si.status = (g_stop || quit_key) ? "Aborted" : "Benchmark complete";
+        if (!quiet) print_status(&si);
+    } else if (g_stop || quit_key) {
+        si.status = "Quit (session saved)";
+        if (!quiet) {
+            print_status(&si);
+            printf("Resume with: wpavk --restore --session %s\n", session);
+        }
     } else {
-        printf("Not found.\n");
+        remove(restore_path);
+        si.status = "Exhausted";
+        if (!quiet) print_status(&si);
     }
 
     vk_destroy(&vk);
+    free(hs_line);
     handshake_free(&hs);
     return 0;
 }

@@ -14,7 +14,7 @@ pbkdf2.spv: pbkdf2.comp
 pbkdf2_spv.h: pbkdf2.spv
 	$(XXD) -i pbkdf2.spv > pbkdf2_spv.h
 
-wpavk: main.c sha1_cpu.h hc22000.h pbkdf2_spv.h
+wpavk: main.c sha1_cpu.h hc22000.h cli_utils.h pbkdf2_spv.h
 	$(CC) $(CFLAGS) main.c -o wpavk $(LDFLAGS)
 
 install: wpavk
