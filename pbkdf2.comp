@@ -1,0 +1,227 @@
+#version 450
+
+// Optimized PBKDF2-HMAC-SHA1 for Intel HD Graphics 4000 (Ivy Bridge GT2, Vulkan/hasvk).
+//
+// Key optimizations vs draft v1 (which was stuck at SIMD8, 14,084 insts):
+//   1. ONE PBKDF2 output block per invocation (2 * num_cands threads total):
+//      even gid -> INT(1) (first 20 bytes of PMK)
+//      odd  gid -> INT(2) (next 12 bytes of PMK)
+//      Halves live registers -> targets SIMD16 + much smaller I-cache footprint.
+//   2. Pre-built salt blocks (s1, s2) passed from host in push constants.
+//   3. Zero-word skipping in rounds 6..15 AND schedule expansion 16..30.
+//   4. 16-word circular schedule buffer with 5-round register rotation.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint num_cands;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint s1[16]; // pre-built big-endian padded salt || INT(1) block
+    uint s2[16]; // pre-built big-endian padded salt || INT(2) block
+} params;
+
+// Input: 16 big-endian u32 words (64 bytes) per candidate password, zero-padded.
+layout(std430, binding = 0) readonly buffer Passwords {
+    uint pw_words[];
+};
+
+// Output: 8 big-endian u32 words (32 bytes PMK) per candidate password.
+layout(std430, binding = 1) writeonly buffer Outputs {
+    uint pmk_words[];
+};
+
+uint rol(uint x, uint n) {
+    return (x << n) | (x >> (32u - n));
+}
+
+void sha1_compress_16(inout uint st[5], uint m[16]) {
+    uint w[16];
+    for (int i = 0; i < 16; i++) w[i] = m[i];
+
+    uint a = st[0], b = st[1], c = st[2], d = st[3], e = st[4];
+
+    for (int i = 0; i < 80; i++) {
+        uint wi;
+        if (i < 16) {
+            wi = w[i];
+        } else {
+            uint idx = uint(i) & 15u;
+            wi = rol(w[(uint(i) - 3u) & 15u] ^ w[(uint(i) - 8u) & 15u] ^
+                     w[(uint(i) - 14u) & 15u] ^ w[idx], 1u);
+            w[idx] = wi;
+        }
+        uint f, k;
+        if (i < 20)      { f = d ^ (b & (c ^ d));           k = 0x5a827999u; }
+        else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ed9eba1u; }
+        else if (i < 60) { f = (b & c) | (d & (b | c));     k = 0x8f1bbcdcu; }
+        else             { f = b ^ c ^ d;                   k = 0xca62c1d6u; }
+
+        uint t = rol(a, 5u) + f + e + k + wi;
+        e = d; d = c; c = rol(b, 30u); b = a; a = t;
+    }
+
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d; st[4] += e;
+}
+
+// Fast SHA-1 compression for a 20-byte digest following a 64-byte HMAC pad:
+//   m[0..5] = digest, m[5] = 0x80000000, m[6..15] = 0, m[15] = 672.
+// Does NOT zero w[6..14]; skips all known-zero terms in rounds 6..30.
+void sha1_compress_20(inout uint st[5], uint m[5]) {
+    uint w[16];
+    w[0] = m[0];
+    w[1] = m[1];
+    w[2] = m[2];
+    w[3] = m[3];
+    w[4] = m[4];
+    w[5] = 0x80000000u;
+    w[15] = 672u;
+
+    uint a = st[0], b = st[1], c = st[2], d = st[3], e = st[4];
+
+    #define STEP(A,B,C,D,E, F, W, K) do { \
+        uint _t = rol(A, 5u) + (F) + (E) + (K) + (W); \
+        E = _t; B = rol(B, 30u); \
+    } while(false)
+    #define STEP_Z(A,B,C,D,E, F, K) do { \
+        uint _t = rol(A, 5u) + (F) + (E) + (K); \
+        E = _t; B = rol(B, 30u); \
+    } while(false)
+
+    #define F0(B,C,D) ((D) ^ ((B) & ((C) ^ (D))))
+    #define F1(B,C,D) ((B) ^ (C) ^ (D))
+    #define F2(B,C,D) (((B) & (C)) | ((D) & ((B) | (C))))
+
+    #define W_SP(I, EXPR) (w[(I) & 15u] = rol((EXPR), 1u))
+    #define W_GEN(I) (w[(I) & 15u] = rol(w[((I)-3u)&15u] ^ w[((I)-8u)&15u] ^ w[((I)-14u)&15u] ^ w[(I)&15u], 1u))
+
+    // 0..5: message words
+    STEP(a,b,c,d,e, F0(b,c,d), w[0], 0x5a827999u);
+    STEP(e,a,b,c,d, F0(a,b,c), w[1], 0x5a827999u);
+    STEP(d,e,a,b,c, F0(e,a,b), w[2], 0x5a827999u);
+    STEP(c,d,e,a,b, F0(d,e,a), w[3], 0x5a827999u);
+    STEP(b,c,d,e,a, F0(c,d,e), w[4], 0x5a827999u);
+    // 5: 0x80000000
+    STEP(a,b,c,d,e, F0(b,c,d), 0x80000000u, 0x5a827999u);
+    // 6..15: zeros
+    STEP_Z(e,a,b,c,d, F0(a,b,c), 0x5a827999u);
+    STEP_Z(d,e,a,b,c, F0(e,a,b), 0x5a827999u);
+    STEP_Z(c,d,e,a,b, F0(d,e,a), 0x5a827999u);
+    STEP_Z(b,c,d,e,a, F0(c,d,e), 0x5a827999u);
+    STEP_Z(a,b,c,d,e, F0(b,c,d), 0x5a827999u);
+    STEP_Z(e,a,b,c,d, F0(a,b,c), 0x5a827999u);
+    STEP_Z(d,e,a,b,c, F0(e,a,b), 0x5a827999u);
+    STEP_Z(c,d,e,a,b, F0(d,e,a), 0x5a827999u);
+    STEP_Z(b,c,d,e,a, F0(c,d,e), 0x5a827999u);
+    // 15: 672
+    STEP(a,b,c,d,e, F0(b,c,d), 672u, 0x5a827999u);
+
+    // 16..20 (skipping w[6..14] == 0)
+    STEP(e,a,b,c,d, F0(a,b,c), W_SP(16u, w[2] ^ w[0]), 0x5a827999u);
+    STEP(d,e,a,b,c, F0(e,a,b), W_SP(17u, w[3] ^ w[1]), 0x5a827999u);
+    STEP(c,d,e,a,b, F0(d,e,a), W_SP(18u, 672u ^ w[4] ^ w[2]), 0x5a827999u);
+    STEP(b,c,d,e,a, F0(c,d,e), W_SP(19u, w[0] ^ 0x80000000u ^ w[3]), 0x5a827999u);
+
+    // 20..31 (skipping w[6..14] == 0)
+    STEP(a,b,c,d,e, F1(b,c,d), W_SP(20u, w[1] ^ w[4]), 0x6ed9eba1u);
+    STEP(e,a,b,c,d, F1(a,b,c), W_SP(21u, w[2] ^ 0x80000000u), 0x6ed9eba1u);
+    STEP(d,e,a,b,c, F1(e,a,b), W_SP(22u, w[3]), 0x6ed9eba1u);
+    STEP(c,d,e,a,b, F1(d,e,a), W_SP(23u, w[4] ^ 672u), 0x6ed9eba1u);
+    STEP(b,c,d,e,a, F1(c,d,e), W_SP(24u, w[5] ^ w[0]), 0x6ed9eba1u);
+    STEP(a,b,c,d,e, F1(b,c,d), W_SP(25u, w[6] ^ w[1]), 0x6ed9eba1u);
+    STEP(e,a,b,c,d, F1(a,b,c), W_SP(26u, w[7] ^ w[2]), 0x6ed9eba1u);
+    STEP(d,e,a,b,c, F1(e,a,b), W_SP(27u, w[8] ^ w[3]), 0x6ed9eba1u);
+    STEP(c,d,e,a,b, F1(d,e,a), W_SP(28u, w[9] ^ w[4]), 0x6ed9eba1u);
+    STEP(b,c,d,e,a, F1(c,d,e), W_SP(29u, w[10] ^ w[5] ^ 672u), 0x6ed9eba1u);
+    STEP(a,b,c,d,e, F1(b,c,d), W_SP(30u, w[11] ^ w[6] ^ w[0]), 0x6ed9eba1u);
+    STEP(e,a,b,c,d, F1(a,b,c), W_SP(31u, w[12] ^ w[7] ^ w[1] ^ 672u), 0x6ed9eba1u);
+    STEP(d,e,a,b,c, F1(e,a,b), W_GEN(32u), 0x6ed9eba1u);
+    STEP(c,d,e,a,b, F1(d,e,a), W_GEN(33u), 0x6ed9eba1u);
+    STEP(b,c,d,e,a, F1(c,d,e), W_GEN(34u), 0x6ed9eba1u);
+
+    // 35..40
+    STEP(a,b,c,d,e, F1(b,c,d), W_GEN(35u), 0x6ed9eba1u);
+    STEP(e,a,b,c,d, F1(a,b,c), W_GEN(36u), 0x6ed9eba1u);
+    STEP(d,e,a,b,c, F1(e,a,b), W_GEN(37u), 0x6ed9eba1u);
+    STEP(c,d,e,a,b, F1(d,e,a), W_GEN(38u), 0x6ed9eba1u);
+    STEP(b,c,d,e,a, F1(c,d,e), W_GEN(39u), 0x6ed9eba1u);
+
+    // 40..60
+    for (uint i = 40u; i < 60u; i += 5u) {
+        STEP(a,b,c,d,e, F2(b,c,d), W_GEN(i + 0u), 0x8f1bbcdcu);
+        STEP(e,a,b,c,d, F2(a,b,c), W_GEN(i + 1u), 0x8f1bbcdcu);
+        STEP(d,e,a,b,c, F2(e,a,b), W_GEN(i + 2u), 0x8f1bbcdcu);
+        STEP(c,d,e,a,b, F2(d,e,a), W_GEN(i + 3u), 0x8f1bbcdcu);
+        STEP(b,c,d,e,a, F2(c,d,e), W_GEN(i + 4u), 0x8f1bbcdcu);
+    }
+
+    // 60..80
+    for (uint i = 60u; i < 80u; i += 5u) {
+        STEP(a,b,c,d,e, F1(b,c,d), W_GEN(i + 0u), 0xca62c1d6u);
+        STEP(e,a,b,c,d, F1(a,b,c), W_GEN(i + 1u), 0xca62c1d6u);
+        STEP(d,e,a,b,c, F1(e,a,b), W_GEN(i + 2u), 0xca62c1d6u);
+        STEP(c,d,e,a,b, F1(d,e,a), W_GEN(i + 3u), 0xca62c1d6u);
+        STEP(b,c,d,e,a, F1(c,d,e), W_GEN(i + 4u), 0xca62c1d6u);
+    }
+
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d; st[4] += e;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint cand = gid >> 1u;
+    uint blk  = gid & 1u;
+    if (cand >= params.num_cands) return;
+
+    uint base = cand * 16u;
+    uint pad[16];
+    for (int i = 0; i < 16; i++) pad[i] = pw_words[base + uint(i)] ^ 0x36363636u;
+    uint ipad_st[5] = uint[5](0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u);
+    sha1_compress_16(ipad_st, pad);
+
+    for (int i = 0; i < 16; i++) pad[i] ^= (0x36363636u ^ 0x5c5c5c5cu);
+    uint opad_st[5] = uint[5](0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u);
+    sha1_compress_16(opad_st, pad);
+
+    // U_1 = HMAC(pw, salt || INT(blk + 1))
+    uint salt[16];
+    if (blk == 0u) {
+        for (int i = 0; i < 16; i++) salt[i] = params.s1[i];
+    } else {
+        for (int i = 0; i < 16; i++) salt[i] = params.s2[i];
+    }
+    uint in_st[5] = ipad_st;
+    sha1_compress_16(in_st, salt);
+    uint u[5] = opad_st;
+    sha1_compress_20(u, in_st);
+
+    uint t[5] = u;
+
+    // Iterations 2..=4096 (branch-free inner loop).
+    for (int iter = 1; iter < 4096; iter++) {
+        uint ih[5] = ipad_st;
+        sha1_compress_20(ih, u);
+        uint oh[5] = opad_st;
+        sha1_compress_20(oh, ih);
+        u = oh;
+        t[0] ^= u[0];
+        t[1] ^= u[1];
+        t[2] ^= u[2];
+        t[3] ^= u[3];
+        t[4] ^= u[4];
+    }
+
+    uint obase = cand * 8u;
+    if (blk == 0u) {
+        pmk_words[obase + 0u] = t[0];
+        pmk_words[obase + 1u] = t[1];
+        pmk_words[obase + 2u] = t[2];
+        pmk_words[obase + 3u] = t[3];
+        pmk_words[obase + 4u] = t[4];
+    } else {
+        pmk_words[obase + 5u] = t[0];
+        pmk_words[obase + 6u] = t[1];
+        pmk_words[obase + 7u] = t[2];
+    }
+}
